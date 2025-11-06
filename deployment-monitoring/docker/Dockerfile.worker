@@ -1,0 +1,67 @@
+# Multi-stage Docker build for Queue Worker
+FROM python:3.11-slim as builder
+
+WORKDIR /app
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y \
+    gcc \
+    g++ \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy requirements and install dependencies
+COPY requirements.txt pyproject.toml ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy source code
+COPY . .
+
+# Run linting and tests (queue-specific)
+RUN python -m flake8 --max-line-length=100 --ignore=E203,W503 queueing/
+RUN python -m pytest tests/test_queue.py -v --tb=short
+
+# Production stage
+FROM python:3.11-slim as production
+
+# Create non-root user
+RUN groupadd -r worker && useradd -r -g worker worker
+
+WORKDIR /app
+
+# Install only runtime dependencies
+RUN apt-get update && apt-get install -y \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy requirements and install production dependencies
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt && \
+    pip cache purge
+
+# Copy application code
+COPY --from=builder /app/queueing ./queueing
+COPY --from=builder /app/database ./database
+COPY --from=builder /app/caching ./caching
+COPY --from=builder /app/logic ./logic
+COPY --from=builder /app/config.py ./
+COPY --from=builder /app/dependencies.py ./
+COPY --from=builder /app/queue_worker.py ./
+
+# Create directories for logs
+RUN mkdir -p /app/logs && \
+    chown -R worker:worker /app
+
+# Switch to non-root user
+USER worker
+
+# Health check for worker process
+HEALTHCHECK --interval=60s --timeout=30s --start-period=10s --retries=3 \
+    CMD pgrep -f "queue_worker.py" || exit 1
+
+# Environment variables
+ENV PYTHONPATH=/app
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# Run queue worker
+CMD ["python", "queue_worker.py"]

@@ -1,0 +1,278 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: scalable-postgres
+    environment:
+      POSTGRES_DB: scalable_backend
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres123
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "6432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./deployment-monitoring/monitoring/sql/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - scalable-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d scalable_backend"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # Redis Cache
+  redis:
+    image: redis:7-alpine
+    container_name: scalable-redis
+    ports:
+      - "7379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - scalable-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+    command: redis-server --appendonly yes
+
+  # Zookeeper for Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    container_name: scalable-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - scalable-network
+    healthcheck:
+      test: ["CMD", "nc", "-vz", "localhost", "2181"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Kafka Message Broker
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    container_name: scalable-kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      - "10092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:10092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+    networks:
+      - scalable-network
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:10092"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # FastAPI Application
+  api:
+    build:
+      context: .
+      dockerfile: ./deployment-monitoring/docker/Dockerfile.api
+    container_name: scalable-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    ports:
+      - "9000:8000"
+    environment:
+      # Database
+      DATABASE_URL: postgresql://postgres:postgres123@postgres:6432/scalable_backend
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 6432
+      DATABASE_NAME: scalable_backend
+      DATABASE_USER: postgres
+      DATABASE_PASSWORD: postgres123
+      
+      # Redis
+      REDIS_URL: redis://redis:7379/0
+      REDIS_HOST: redis
+      REDIS_PORT: 7379
+      
+      # Kafka
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      
+      # Application
+      ENVIRONMENT: development
+      LOG_LEVEL: INFO
+      API_V1_STR: /api/v1
+      
+      # Security
+      SECRET_KEY: dev-secret-key-change-in-production
+      ACCESS_TOKEN_EXPIRE_MINUTES: 30
+      
+      # Monitoring
+      PROMETHEUS_METRICS_PATH: /metrics
+      TRACING_ENABLED: true
+      JAEGER_ENDPOINT: http://jaeger:14268/api/traces
+    volumes:
+      - ./logs:/app/logs
+    networks:
+      - scalable-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # Queue Worker
+  worker:
+    build:
+      context: .
+      dockerfile: ./deployment-monitoring/docker/Dockerfile.worker
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    environment:
+      # Database
+      DATABASE_URL: postgresql://postgres:postgres123@postgres:6432/scalable_backend
+      DATABASE_HOST: postgres
+      DATABASE_PORT: 6432
+      DATABASE_NAME: scalable_backend
+      DATABASE_USER: postgres
+      DATABASE_PASSWORD: postgres123
+      
+      # Redis
+      REDIS_URL: redis://redis:7379/0
+      REDIS_HOST: redis
+      REDIS_PORT: 7379
+      
+      # Kafka
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      
+      # Application
+      ENVIRONMENT: development
+      LOG_LEVEL: INFO
+      
+      # Worker specific
+      WORKER_CONCURRENCY: 4
+      WORKER_NAME: queue-worker-1
+      
+      # Monitoring
+      PROMETHEUS_METRICS_PATH: /metrics
+      TRACING_ENABLED: true
+      JAEGER_ENDPOINT: http://jaeger:14268/api/traces
+    volumes:
+      - ./logs:/app/logs
+    networks:
+      - scalable-network
+    restart: unless-stopped
+
+  # Prometheus Monitoring
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: scalable-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deployment-monitoring/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./deployment-monitoring/monitoring/alerts.yml:/etc/prometheus/alerts.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--web.enable-lifecycle'
+      - '--web.enable-admin-api'
+    networks:
+      - scalable-network
+    restart: unless-stopped
+
+  # Grafana Dashboard
+  grafana:
+    image: grafana/grafana:10.0.0
+    container_name: scalable-grafana
+    depends_on:
+      - prometheus
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_USERS_ALLOW_SIGN_UP: false
+      GF_INSTALL_PLUGINS: grafana-piechart-panel
+    volumes:
+      - ./deployment-monitoring/monitoring/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml
+      - ./deployment-monitoring/monitoring/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml
+      - ./deployment-monitoring/monitoring/grafana/dashboards:/var/lib/grafana/dashboards
+      - grafana_data:/var/lib/grafana
+    networks:
+      - scalable-network
+    restart: unless-stopped
+
+  # Jaeger Tracing
+  jaeger:
+    image: jaegertracing/all-in-one:1.47
+    container_name: scalable-jaeger
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "14268:14268"  # Jaeger collector HTTP
+    environment:
+      COLLECTOR_OTLP_ENABLED: true
+    networks:
+      - scalable-network
+    restart: unless-stopped
+
+  # Nginx Load Balancer
+  nginx:
+    image: nginx:alpine
+    container_name: scalable-nginx
+    depends_on:
+      - api
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deployment-monitoring/nginx/nginx.conf:/etc/nginx/nginx.conf
+      - ./deployment-monitoring/nginx/ssl:/etc/nginx/ssl
+    networks:
+      - scalable-network
+    restart: unless-stopped
+
+# Networks
+networks:
+  scalable-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+# Volumes
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
